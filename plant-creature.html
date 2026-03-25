@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Plant Creature – Circle Interceptor</title>
+<style>
+*, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; overflow: hidden; }
+canvas { display: block; }
+#hud {
+  position: fixed; top: 18px; right: 22px;
+  color: #7fff44; font: bold 22px/1 'Courier New', monospace;
+  text-shadow: 0 0 8px #44ff00, 0 0 22px #22cc00;
+  pointer-events: none; user-select: none;
+}
+#hud span { color: #ccff88; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">CONSUMED: <span id="score">0</span></div>
+<script>
+'use strict';
+
+/* ═══════════════════════════════════════════════════════════════════
+   PLANT CREATURE — High-speed circle interception simulation
+   ═══════════════════════════════════════════════════════════════════ */
+
+const canvas  = document.getElementById('c');
+const ctx     = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+
+let W, H;
+function resize() { W = canvas.width = innerWidth; H = canvas.height = innerHeight; }
+resize();
+addEventListener('resize', resize);
+
+// ── Math helpers ───────────────────────────────────────────────────
+const TAU   = Math.PI * 2;
+const rnd   = (a, b) => Math.random() * (b - a) + a;
+const lerp  = (a, b, t) => a + (b - a) * t;
+const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+const dist2 = (ax, ay, bx, by) => (bx - ax) ** 2 + (by - ay) ** 2;
+
+// ── Simulation constants ───────────────────────────────────────────
+const PLANT_CX  = 95;   // x-centre of creature body
+const N_ARMS    = 10;   // vine arms sprouting from body
+const ARM_SEGS  = 9;    // IK segments per arm
+const SEG_LEN   = 30;   // px per segment  →  max reach = 270 px
+const DETECT_R  = 650;  // arm target-search radius
+const EAT_DIST  = 26;   // tip must be this close to eat
+
+const CIRCLE_COLORS = [
+  '#ff3366','#ff7722','#ffdd11',
+  '#33ffaa','#11ccff','#aa33ff','#ff33ff','#88ff33',
+];
+
+// ── State ──────────────────────────────────────────────────────────
+let circles   = [];
+let particles = [];
+let arms      = [];
+let score     = 0;
+let frame     = 0;
+let nextSpawn = 60;
+
+// Pre-computed root splines (static decorative roots)
+let rootSplines = [];
+
+// ══════════════════════════════════════════════════════════════════
+// PARTICLE SYSTEM
+// ══════════════════════════════════════════════════════════════════
+function burst(x, y, color) {
+  for (let i = 0; i < 18; i++) {
+    const ang = rnd(0, TAU), spd = rnd(1.5, 9);
+    particles.push({
+      x, y,
+      vx: Math.cos(ang) * spd,
+      vy: Math.sin(ang) * spd - rnd(0.5, 3),
+      r: rnd(2.5, 8),
+      life: 1.0,
+      decay: rnd(0.018, 0.042),
+      color,
+    });
+  }
+}
+
+function updateParticles() {
+  for (const p of particles) {
+    p.x  += p.vx; p.y += p.vy;
+    p.vy += 0.18; p.vx *= 0.96; p.vy *= 0.96;
+    p.life -= p.decay;
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = p.life * p.life;
+    ctx.shadowColor = p.color;
+    ctx.shadowBlur  = 12;
+    ctx.fillStyle   = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * p.life, 0, TAU);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.shadowBlur  = 0;
+}
+
+// ══════════════════════════════════════════════════════════════════
+// CIRCLES
+// ══════════════════════════════════════════════════════════════════
+function spawnCircle() {
+  const r     = rnd(9, 22);
+  const baseY = rnd(r + 40, H - r - 40);
+  circles.push({
+    x: W + r + 6,
+    y: baseY, baseY,
+    r,
+    vx:    -rnd(5, 9),
+    amp:   rnd(40, 120),
+    freq:  rnd(0.018, 0.065),
+    phase: rnd(0, TAU),
+    color: CIRCLE_COLORS[Math.random() * CIRCLE_COLORS.length | 0],
+    alpha: 1.0,
+    consumed: false,
+    owner: -1,   // index of the arm that claimed it, -1 = free
+  });
+}
+
+function updateCircles() {
+  for (const c of circles) {
+    if (!c.consumed) {
+      c.x += c.vx;
+      c.y  = c.baseY + Math.sin(c.phase + frame * c.freq) * c.amp;
+      c.y  = clamp(c.y, c.r + 8, H - c.r - 8);
+    } else {
+      c.alpha -= 0.05;
+    }
+  }
+  circles = circles.filter(c => c.alpha > 0 && c.x > PLANT_CX - 30);
+}
+
+function drawCircles() {
+  for (const c of circles) {
+    if (c.alpha <= 0) continue;
+    ctx.globalAlpha = c.alpha;
+
+    // Motion trail (ghost echoes behind fast-moving circle)
+    if (!c.consumed) {
+      for (let t = 1; t <= 5; t++) {
+        ctx.globalAlpha = c.alpha * (0.13 - t * 0.022);
+        ctx.fillStyle   = c.color;
+        ctx.beginPath();
+        ctx.arc(c.x - c.vx * t * 2, c.y, c.r * (1 - t * 0.14), 0, TAU);
+        ctx.fill();
+      }
+      ctx.globalAlpha = c.alpha;
+    }
+
+    ctx.shadowColor = c.color;
+    ctx.shadowBlur  = 22;
+    ctx.fillStyle   = c.color;
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, c.r, 0, TAU);
+    ctx.fill();
+    ctx.shadowBlur  = 0;
+    ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+    ctx.lineWidth   = 1.5;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// FABRIK INVERSE KINEMATICS
+// ══════════════════════════════════════════════════════════════════
+// Solve a chain of joints so its tip reaches (tx,ty) while base stays at (bx,by).
+function fabrik(J, segLen, tx, ty, bx, by) {
+  const n = J.length;
+  // ─ Backward pass: pull tip toward target ─
+  J[n - 1].x = tx;
+  J[n - 1].y = ty;
+  for (let i = n - 2; i >= 0; i--) {
+    const dx = J[i].x - J[i + 1].x;
+    const dy = J[i].y - J[i + 1].y;
+    const s  = segLen / (Math.sqrt(dx * dx + dy * dy) || 1e-5);
+    J[i].x   = J[i + 1].x + dx * s;
+    J[i].y   = J[i + 1].y + dy * s;
+  }
+  // ─ Forward pass: re-anchor base ─
+  J[0].x = bx;
+  J[0].y = by;
+  for (let i = 1; i < n; i++) {
+    const dx = J[i].x - J[i - 1].x;
+    const dy = J[i].y - J[i - 1].y;
+    const s  = segLen / (Math.sqrt(dx * dx + dy * dy) || 1e-5);
+    J[i].x   = J[i - 1].x + dx * s;
+    J[i].y   = J[i - 1].y + dy * s;
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// ARM (vine tentacle with IK)
+// ══════════════════════════════════════════════════════════════════
+class Arm {
+  constructor(id, bx, by, restAngle) {
+    this.id        = id;
+    this.bx        = bx;
+    this.by        = by;
+    this.restAngle = restAngle;
+    this.phase     = rnd(0, TAU);
+    this.swayF     = rnd(0.007, 0.018);
+
+    // Initialise joints linearly along rest direction
+    this.J = [];
+    for (let i = 0; i <= ARM_SEGS; i++) {
+      this.J.push({
+        x: bx + Math.cos(restAngle) * i * SEG_LEN,
+        y: by + Math.sin(restAngle) * i * SEG_LEN,
+      });
+    }
+
+    this.target  = null;  // targeted circle
+    this.flash   = 0;     // eat-flash timer
+    // Leaf pairs at segments 2 and 5 (pre-computed angles, updated each frame)
+    this.leafAngs = [0, 0];
+  }
+
+  get tip() { return this.J[ARM_SEGS]; }
+
+  // ── Target management ──────────────────────────────────────────
+  claim(c) {
+    if (this.target && this.target !== c) this.target.owner = -1;
+    this.target = c;
+    c.owner     = this.id;
+  }
+
+  release() {
+    if (this.target) { this.target.owner = -1; this.target = null; }
+  }
+
+  // ── Per-frame update ───────────────────────────────────────────
+  update() {
+    this.phase += this.swayF;
+    if (this.flash > 0) this.flash--;
+
+    // Drop dead / escaped targets
+    if (this.target && (this.target.consumed || this.target.x < PLANT_CX - 15)) {
+      this.release();
+    }
+
+    // Acquire nearest free circle within detection radius
+    if (!this.target) {
+      let best = null, bestPri = 1e9;
+      for (const c of circles) {
+        if (c.consumed) continue;
+        if (c.owner >= 0 && c.owner !== this.id) continue;
+        const d2 = dist2(this.bx, this.by, c.x, c.y);
+        if (d2 > DETECT_R * DETECT_R) continue;
+        // Lower priority number = more desirable.
+        // Prefer urgent (low x) circles, penalise distance lightly.
+        const pri = c.x * 0.45 + Math.sqrt(d2) * 0.28;
+        if (pri < bestPri) { bestPri = pri; best = c; }
+      }
+      if (best) this.claim(best);
+    }
+
+    // Compute IK tip goal
+    let gx, gy;
+    if (this.target) {
+      // Lead the interception: aim at where the circle will be in ~6 frames
+      gx = this.target.x + this.target.vx * 6;
+      gy = this.target.y;
+    } else {
+      // Idle sway
+      const a = this.restAngle + Math.sin(this.phase) * 0.42;
+      gx = this.bx + Math.cos(a) * ARM_SEGS * SEG_LEN;
+      gy = this.by + Math.sin(a) * ARM_SEGS * SEG_LEN;
+    }
+
+    // Spring tip toward goal (lerp for smooth organic movement)
+    const speed = this.target ? 0.32 : 0.07;
+    const tip   = this.tip;
+    const nx    = lerp(tip.x, gx, speed);
+    const ny    = lerp(tip.y, gy, speed);
+    fabrik(this.J, SEG_LEN, nx, ny, this.bx, this.by);
+
+    // Update leaf angles from segment directions
+    for (const li of [0, 1]) {
+      const si = li === 0 ? 2 : 5;
+      if (si < this.J.length - 1) {
+        const ja = this.J[si], jb = this.J[si + 1];
+        this.leafAngs[li] = Math.atan2(jb.y - ja.y, jb.x - ja.x);
+      }
+    }
+
+    // Eat check
+    if (this.target && !this.target.consumed) {
+      const t  = this.tip;
+      const d2 = dist2(t.x, t.y, this.target.x, this.target.y);
+      if (d2 < (this.target.r + EAT_DIST) ** 2) {
+        burst(this.target.x, this.target.y, this.target.color);
+        this.target.consumed = true;
+        this.flash = 55;
+        score++;
+        scoreEl.textContent = score;
+        this.release();
+      }
+    }
+  }
+
+  // ── Draw ───────────────────────────────────────────────────────
+  draw() {
+    const eating = this.flash > 0;
+    const active = this.target !== null;
+    const n      = this.J.length;
+
+    // ─ Vine segments ─
+    for (let i = 0; i < n - 1; i++) {
+      const t  = i / (n - 2);
+      const w  = lerp(eating ? 14 : (active ? 11 : 8), 2.5, t);
+      const a0 = this.J[i], a1 = this.J[i + 1];
+
+      ctx.lineWidth  = w;
+      ctx.lineCap    = 'round';
+      ctx.lineJoin   = 'round';
+
+      if (eating) {
+        const hue = 80 + Math.sin(this.phase * 7 + i * 0.6) * 35;
+        ctx.shadowColor = `hsl(${hue},100%,68%)`;
+        ctx.shadowBlur  = 22;
+        ctx.strokeStyle = `hsl(${hue},100%,${52 + t * 24}%)`;
+      } else if (active) {
+        ctx.shadowColor = '#55ff33';
+        ctx.shadowBlur  = 10;
+        ctx.strokeStyle = `hsl(116,70%,${26 + t * 22}%)`;
+      } else {
+        ctx.shadowColor = '#0c2506';
+        ctx.shadowBlur  = 3;
+        ctx.strokeStyle = `hsl(118,50%,${20 + t * 14}%)`;
+      }
+
+      ctx.beginPath();
+      ctx.moveTo(a0.x, a0.y);
+      ctx.lineTo(a1.x, a1.y);
+      ctx.stroke();
+    }
+    ctx.shadowBlur = 0;
+
+    // ─ Leaves at segments 2 and 5 ─
+    if (!eating) {
+      const leafSegs = [2, 5];
+      leafSegs.forEach((si, li) => {
+        if (si < this.J.length) {
+          const j   = this.J[si];
+          const ang = this.leafAngs[li];
+          const sz  = 9 + Math.sin(this.phase * 1.8 + si) * 2.5;
+          this._drawLeaf(j.x, j.y, ang + Math.PI * 0.5, sz);
+          this._drawLeaf(j.x, j.y, ang - Math.PI * 0.5, sz);
+        }
+      });
+    }
+
+    // ─ Tip bud ─
+    const tip = this.tip;
+    const br  = eating ? 14 : (active ? 10 : 6.5);
+
+    if (eating) {
+      ctx.shadowColor = '#ffff99';
+      ctx.shadowBlur  = 28;
+      const hue = 55 + Math.sin(this.phase * 5) * 18;
+      ctx.fillStyle   = `hsl(${hue},100%,76%)`;
+    } else {
+      ctx.shadowColor = '#55ff33';
+      ctx.shadowBlur  = active ? 16 : 6;
+      ctx.fillStyle   = active ? '#88ff44' : '#55cc22';
+    }
+    ctx.beginPath();
+    ctx.arc(tip.x, tip.y, br, 0, TAU);
+    ctx.fill();
+
+    // Tiny petal spikes on bud
+    if (active || eating) {
+      const petals = 5;
+      for (let p = 0; p < petals; p++) {
+        const pa = (p / petals) * TAU + this.phase * 2;
+        const pr = br * 1.7;
+        ctx.fillStyle   = eating ? '#ffff44' : '#aaffaa';
+        ctx.shadowColor = eating ? '#ffff00' : '#44ff44';
+        ctx.shadowBlur  = 8;
+        ctx.beginPath();
+        ctx.arc(tip.x + Math.cos(pa) * pr, tip.y + Math.sin(pa) * pr, br * 0.35, 0, TAU);
+        ctx.fill();
+      }
+    }
+    ctx.shadowBlur = 0;
+  }
+
+  _drawLeaf(x, y, ang, sz) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(ang);
+    ctx.globalAlpha = 0.58;
+    ctx.fillStyle   = '#2a8c18';
+    ctx.beginPath();
+    ctx.ellipse(0, -sz * 0.52, sz * 0.27, sz * 0.54, 0, 0, TAU);
+    ctx.fill();
+    // Leaf vein
+    ctx.globalAlpha = 0.3;
+    ctx.strokeStyle = '#6adc44';
+    ctx.lineWidth   = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, -sz);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// PLANT BODY (the creature's central mass on the left)
+// ══════════════════════════════════════════════════════════════════
+let bodyPhase = 0;
+let eyeExcite = 0;
+
+function initArms() {
+  // Spread arms across full screen height, alternating slight angles
+  const fracs  = [0.06, 0.17, 0.28, 0.39, 0.50, 0.61, 0.72, 0.83, 0.91, 0.97];
+  const angles = [-0.20, 0.10, -0.12, 0.15, -0.08, 0.12, -0.15, 0.08, -0.10, 0.18];
+  fracs.forEach((f, i) => {
+    const bx = PLANT_CX + Math.sin(i * 2.4) * 13;
+    const by = H * f;
+    arms.push(new Arm(i, bx, by, angles[i]));
+  });
+}
+
+function initRoots() {
+  // Pre-compute decorative root bezier control points
+  rootSplines = [];
+  for (let i = 0; i < 5; i++) {
+    const rx = PLANT_CX - 25 + (i - 2) * 18;
+    rootSplines.push([
+      { x: rx, y: H - 5 },
+      { x: rx + rnd(-20, 20), y: H + 25 },
+      { x: rx + rnd(-35, 35), y: H + 55 },
+      { x: rx + rnd(-45, 45), y: H + 90 },
+    ]);
+  }
+}
+
+function updatePlant() {
+  bodyPhase += 0.007;
+  eyeExcite  = Math.max(0, eyeExcite - 0.03);
+
+  arms.forEach(a => a.update());
+
+  // Emergency: if an unowned circle is dangerously close to the boundary,
+  // force the nearest idle arm onto it immediately.
+  for (const c of circles) {
+    if (c.consumed || c.x >= 260 || c.owner >= 0) continue;
+    let best = null, bd = 1e9;
+    for (const a of arms) {
+      if (a.target) continue;
+      const d = Math.abs(a.by - c.y);
+      if (d < bd) { bd = d; best = a; }
+    }
+    if (best) best.claim(c);
+  }
+
+  // Track excitement for eyes
+  const eating = arms.filter(a => a.flash > 0).length;
+  if (eating > 0) eyeExcite = Math.min(1, eyeExcite + 0.3 * eating);
+}
+
+function drawBody() {
+  const cx = PLANT_CX - 28;
+  const cy = H * 0.5;
+  const rx = 60;
+  const ry = H * 0.51;
+
+  // ─ Ambient halo ─
+  const halo = ctx.createRadialGradient(cx, cy, ry * 0.05, cx, cy, ry + 50);
+  halo.addColorStop(0, 'rgba(28,90,8,0.50)');
+  halo.addColorStop(1, 'rgba(5,25,5,0.0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx + 45, ry + 45, 0, 0, TAU);
+  ctx.fill();
+
+  // ─ Body shape ─
+  ctx.shadowColor = '#0d3006';
+  ctx.shadowBlur  = 22;
+  const bodyG = ctx.createLinearGradient(cx - rx, cy, cx + rx, cy);
+  bodyG.addColorStop(0, '#0a1b06');
+  bodyG.addColorStop(0.4, '#1a3a0c');
+  bodyG.addColorStop(1, '#0a1b06');
+  ctx.fillStyle = bodyG;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx, ry, 0, 0, TAU);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // ─ Surface highlight ─
+  const hl = ctx.createRadialGradient(cx + 10, cy - 100, 8, cx, cy, ry * 0.75);
+  hl.addColorStop(0, 'rgba(90,200,45,0.25)');
+  hl.addColorStop(1, 'rgba(90,200,45,0.0)');
+  ctx.fillStyle = hl;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx * 0.82, ry * 0.82, 0, 0, TAU);
+  ctx.fill();
+
+  // ─ Segment lines (bark texture) ─
+  ctx.strokeStyle = 'rgba(10,40,5,0.5)';
+  ctx.lineWidth   = 1;
+  for (let i = 0; i < 6; i++) {
+    const sy = cy - ry + (i / 5) * ry * 1.6;
+    const hw = Math.sqrt(Math.max(0, 1 - ((sy - cy) / ry) ** 2)) * rx;
+    ctx.beginPath();
+    ctx.moveTo(cx - hw * 0.9, sy);
+    ctx.lineTo(cx + hw * 0.9, sy);
+    ctx.stroke();
+  }
+
+  // ─ Eyes ─
+  _drawEye(cx - 14, cy - H * 0.08, 13);
+  _drawEye(cx + 18, cy - H * 0.08, 13);
+
+  // ─ Mouth ─
+  _drawMouth(cx + 2, cy - H * 0.03);
+
+  // ─ Roots ─
+  _drawRoots();
+}
+
+function _drawEye(x, y, r) {
+  const pulse   = 0.82 + Math.sin(bodyPhase * 3.8) * 0.18;
+  const excited = eyeExcite > 0.1;
+  const irisHue = excited ? lerp(115, 55, eyeExcite) : 115;
+  const irisLit = 50 * pulse + eyeExcite * 25;
+
+  // Glow ring
+  ctx.shadowColor = excited ? `hsl(${irisHue},100%,65%)` : '#44ff22';
+  ctx.shadowBlur  = (20 + eyeExcite * 20) * pulse;
+
+  // Sclera
+  ctx.fillStyle = '#080808';
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, TAU);
+  ctx.fill();
+
+  // Iris
+  ctx.fillStyle = `hsl(${irisHue},100%,${irisLit}%)`;
+  ctx.beginPath();
+  ctx.arc(x, y, r * 0.65, 0, TAU);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // Pupil — vertical slit that dilates with excitement
+  const slitW = excited ? r * 0.12 : r * 0.20;
+  ctx.fillStyle = '#000';
+  ctx.beginPath();
+  ctx.ellipse(x, y, slitW, r * 0.52, 0, 0, TAU);
+  ctx.fill();
+
+  // Specular
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.beginPath();
+  ctx.arc(x - r * 0.27, y - r * 0.28, r * 0.22, 0, TAU);
+  ctx.fill();
+}
+
+function _drawMouth(x, y) {
+  const eating   = arms.some(a => a.flash > 0);
+  const openness = eating
+    ? 0.40 + Math.sin(bodyPhase * 8) * 0.08
+    : 0.13 + Math.sin(bodyPhase * 2.2) * 0.04;
+
+  ctx.strokeStyle = '#55ff33';
+  ctx.lineWidth   = 3;
+  ctx.lineCap     = 'round';
+  ctx.shadowColor = '#55ff33';
+  ctx.shadowBlur  = eating ? 18 : 7;
+  ctx.beginPath();
+  ctx.moveTo(x - 14, y);
+  ctx.quadraticCurveTo(x, y + 22 * openness, x + 14, y);
+  ctx.stroke();
+
+  // Teeth (tiny nubs on upper line when open)
+  if (eating) {
+    ctx.fillStyle   = '#aaffaa';
+    ctx.shadowColor = '#88ff55';
+    ctx.shadowBlur  = 6;
+    for (let t = 0; t < 3; t++) {
+      const tx = x - 10 + t * 10;
+      ctx.beginPath();
+      ctx.arc(tx, y - 1, 2.5, 0, TAU);
+      ctx.fill();
+    }
+  }
+  ctx.shadowBlur = 0;
+}
+
+function _drawRoots() {
+  for (const pts of rootSplines) {
+    ctx.strokeStyle = '#1a4208';
+    ctx.lineWidth   = 3;
+    ctx.lineCap     = 'round';
+    ctx.shadowBlur  = 0;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    ctx.bezierCurveTo(pts[1].x, pts[1].y, pts[2].x, pts[2].y, pts[3].x, pts[3].y);
+    ctx.stroke();
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// BACKGROUND
+// ══════════════════════════════════════════════════════════════════
+function drawBackground() {
+  // Base fill
+  ctx.fillStyle = '#05080d';
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle scanlines
+  ctx.fillStyle = 'rgba(0,0,0,0.045)';
+  for (let y = 0; y < H; y += 3) ctx.fillRect(0, y, W, 1);
+
+  // Left ambient (plant bioluminescence)
+  const lg = ctx.createLinearGradient(0, 0, 280, 0);
+  lg.addColorStop(0, 'rgba(16,65,5,0.35)');
+  lg.addColorStop(1, 'rgba(16,65,5,0.0)');
+  ctx.fillStyle = lg;
+  ctx.fillRect(0, 0, 280, H);
+
+  // Right danger zone (circles spawn here)
+  const rz = ctx.createLinearGradient(W - 90, 0, W, 0);
+  rz.addColorStop(0, 'rgba(110,0,0,0.0)');
+  rz.addColorStop(1, 'rgba(110,0,0,0.12)');
+  ctx.fillStyle = rz;
+  ctx.fillRect(W - 90, 0, 90, H);
+
+  // Incoming blip indicators on right edge per-circle
+  for (const c of circles) {
+    if (c.consumed) continue;
+    const urgency = clamp(1 - (c.x - PLANT_CX) / W, 0, 1);
+    ctx.globalAlpha = urgency * 0.75;
+    ctx.fillStyle   = c.color;
+    ctx.shadowColor = c.color;
+    ctx.shadowBlur  = 10;
+    ctx.fillRect(W - 7, c.y - 4, 7, 8);
+  }
+  ctx.globalAlpha = 1;
+  ctx.shadowBlur  = 0;
+}
+
+// ══════════════════════════════════════════════════════════════════
+// MAIN LOOP
+// ══════════════════════════════════════════════════════════════════
+initArms();
+initRoots();
+
+function loop() {
+  frame++;
+
+  // ─ Spawn circles ─
+  if (--nextSpawn <= 0) {
+    spawnCircle();
+    // Occasionally double-spawn to create bursts
+    if (Math.random() < 0.22) spawnCircle();
+    nextSpawn = Math.floor(rnd(55, 115));
+  }
+
+  // ─ Update ─
+  updateCircles();
+  updateParticles();
+  updatePlant();
+
+  // ─ Draw ─
+  drawBackground();
+  drawCircles();
+  drawParticles();
+  drawBody();
+  arms.forEach(a => a.draw());
+
+  requestAnimationFrame(loop);
+}
+
+loop();
+</script>
+</body>
+</html>
